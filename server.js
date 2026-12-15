@@ -4035,7 +4035,9 @@ app.get('/api/facturacion/c2c/dtes', requireIntegrationKey, (req, res) => {
     const desde = String(req.query.desde || '').trim();
     // Las fechas en movimientos pueden venir en DD-MM-YYYY (cartola CL) o YYYY-MM-DD.
     // Normalizamos a YYYY-MM-DD para filtrar, ordenar y devolver de forma consistente.
-    const F = "COALESCE(NULLIF(TRIM(fecha_facturacion),''), fecha, '')";
+    // Para CRUZAR con la orden C2C se usa la fecha del MOVIMIENTO bancario (fecha real
+    // del abono), NO la fecha de emision (fecha_facturacion, que se fuerza a fin de mes).
+    const F = "COALESCE(NULLIF(TRIM(fecha),''), fecha_facturacion, '')";
     const NORM = "CASE WHEN " + F + " LIKE '__-__-____' THEN substr(" + F + ",7,4)||'-'||substr(" + F + ",4,2)||'-'||substr(" + F + ",1,2) ELSE substr(" + F + ",1,10) END";
     let sql = "SELECT id, empresa_id, folio_dte, tipo_dte, rut, rut_normalizado, razon_social, nombre_origen, email_receptor, monto, monto_total, (" + NORM + ") AS fnorm FROM movimientos WHERE estado='facturado' AND folio_dte IS NOT NULL AND TRIM(folio_dte)<>''";
     const args = [];

@@ -4033,13 +4033,17 @@ app.get('/api/facturacion/c2c/dtes', requireIntegrationKey, (req, res) => {
   try {
     const empresa = String(req.query.empresa_id || '').trim();
     const desde = String(req.query.desde || '').trim();
-    let sql = "SELECT id, empresa_id, folio_dte, tipo_dte, rut, rut_normalizado, razon_social, nombre_origen, email_receptor, monto, monto_total, fecha, fecha_facturacion FROM movimientos WHERE estado='facturado' AND folio_dte IS NOT NULL AND TRIM(folio_dte)<>''";
+    // Las fechas en movimientos pueden venir en DD-MM-YYYY (cartola CL) o YYYY-MM-DD.
+    // Normalizamos a YYYY-MM-DD para filtrar, ordenar y devolver de forma consistente.
+    const F = "COALESCE(NULLIF(TRIM(fecha_facturacion),''), fecha, '')";
+    const NORM = "CASE WHEN " + F + " LIKE '__-__-____' THEN substr(" + F + ",7,4)||'-'||substr(" + F + ",4,2)||'-'||substr(" + F + ",1,2) ELSE substr(" + F + ",1,10) END";
+    let sql = "SELECT id, empresa_id, folio_dte, tipo_dte, rut, rut_normalizado, razon_social, nombre_origen, email_receptor, monto, monto_total, (" + NORM + ") AS fnorm FROM movimientos WHERE estado='facturado' AND folio_dte IS NOT NULL AND TRIM(folio_dte)<>''";
     const args = [];
     if (empresa) { sql += ' AND empresa_id=?'; args.push(empresa); }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(desde)) { sql += " AND substr(COALESCE(fecha_facturacion, fecha),1,10) >= ?"; args.push(desde); }
-    sql += ' ORDER BY COALESCE(fecha_facturacion, fecha) DESC, id DESC LIMIT 2000';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(desde)) { sql += " AND (" + NORM + ") >= ?"; args.push(desde); }
+    sql += " ORDER BY (" + NORM + ") DESC, id DESC LIMIT 2000";
     const rows = db.prepare(sql).all(...args);
-    res.json({ ok: true, dtes: rows.map(r => ({ movId: r.id, empresa_id: r.empresa_id, folio: r.folio_dte, tipoDte: r.tipo_dte, rut: r.rut, rutNorm: r.rut_normalizado, razonSocial: r.razon_social || r.nombre_origen || '', email: r.email_receptor || '', montoCLP: Math.round(r.monto_total || r.monto || 0), fecha: String(r.fecha_facturacion || r.fecha || '').slice(0, 10) })) });
+    res.json({ ok: true, dtes: rows.map(r => ({ movId: r.id, empresa_id: r.empresa_id, folio: r.folio_dte, tipoDte: r.tipo_dte, rut: r.rut, rutNorm: r.rut_normalizado, razonSocial: r.razon_social || r.nombre_origen || '', email: r.email_receptor || '', montoCLP: Math.round(r.monto_total || r.monto || 0), fecha: r.fnorm || '' })) });
   } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 // GET imagen JPG del DTE (render del PDF). Se usa para adjuntar en el chat.

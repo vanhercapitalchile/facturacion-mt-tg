@@ -3974,6 +3974,88 @@ app.get('/api/facturacion/test-haulmer/:empresa_id', requireAuth, async (req, re
 // El PDF se devuelve inline (Content-Disposition) para que el navegador lo abra en pestaña nueva.
 const dtePdfEsBinarioPdf = (buf) => buf && buf.length > 5 && buf.slice(0, 5).toString('latin1') === '%PDF-';
 
+// ═══════════════════════════════════════════════════════════════════════════
+// INTEGRACIÓN TERMINAL C2C — imágenes de DTE para adjuntar en el chat de Binance
+// Opción A: la emisión sigue igual (cartola → DTE). El terminal consulta los DTE
+// ya facturados, los cruza con la orden C2C (RUT+monto+fecha) y envía la imagen.
+// Auth máquina-a-máquina con clave compartida (env TERMINAL_INTEGRATION_KEY).
+// ═══════════════════════════════════════════════════════════════════════════
+function requireIntegrationKey(req, res, next) {
+  const k = process.env.TERMINAL_INTEGRATION_KEY || '';
+  if (!k) return res.status(503).json({ error: 'Integracion no configurada (falta TERMINAL_INTEGRATION_KEY)' });
+  const got = String(req.headers['x-integration-key'] || '');
+  if (!got || got !== k) return res.status(401).json({ error: 'Integration key invalida' });
+  next();
+}
+// Descarga el PDF del DTE desde el proveedor (Haulmer). SimpleFactura: pendiente.
+async function _c2cPdfBuf(mov) {
+  const empresas = getAppData('empresas');
+  const empresa = empresas[mov.empresa_id];
+  if (!empresa) throw new Error('Empresa no encontrada');
+  const folio = parseInt(String(mov.folio_dte).trim());
+  const tipoDte = parseInt(mov.tipo_dte) || 39;
+  if (!folio) throw new Error('Folio no numerico: ' + mov.folio_dte);
+  const hConf = empresa.haulmer || {};
+  if (empresa.proveedor_dte === 'haulmer' || hConf.api_key) {
+    if (!hConf.api_key) throw new Error('Sin API key Haulmer para ' + mov.empresa_id);
+    const rutEmisor = (empresa.rut || '').replace(/\./g, '');
+    const url = `https://api.haulmer.com/v2/dte/document/${encodeURIComponent(rutEmisor)}/${tipoDte}/${folio}/pdf`;
+    const r = await fetch(url, { headers: { 'apikey': hConf.api_key, 'Accept': 'application/pdf, application/json' }, signal: AbortSignal.timeout(30000) });
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (!r.ok) throw new Error('Haulmer HTTP ' + r.status + ': ' + buf.toString('utf8').substring(0, 200));
+    if (dtePdfEsBinarioPdf(buf)) return buf;
+    let j; try { j = JSON.parse(buf.toString('utf8')); } catch (e) { throw new Error('Haulmer respuesta inesperada'); }
+    const b64 = j.pdf || j.PDF || j.file || (j.data && (j.data.pdf || (typeof j.data === 'string' ? j.data : null))) || null;
+    if (!b64) throw new Error('Haulmer sin PDF en JSON');
+    const pb = Buffer.from(String(b64), 'base64');
+    if (!dtePdfEsBinarioPdf(pb)) throw new Error('Haulmer base64 no es PDF');
+    return pb;
+  }
+  throw new Error('Proveedor DTE no soportado para imagen (solo Haulmer por ahora)');
+}
+// Convierte la 1a pagina del PDF a JPG con pdftoppm (poppler-utils, instalado en Docker).
+async function _pdfBufToJpg(pdfBuf) {
+  const os = require('os'), fs = require('fs'), path = require('path');
+  const { execFile } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dte-'));
+  const pdfPath = path.join(dir, 'in.pdf');
+  const outPrefix = path.join(dir, 'out');
+  fs.writeFileSync(pdfPath, pdfBuf);
+  try {
+    await new Promise((resolve, reject) => execFile('pdftoppm', ['-jpeg', '-r', '150', '-f', '1', '-l', '1', pdfPath, outPrefix], (err) => err ? reject(err) : resolve()));
+    const files = fs.readdirSync(dir).filter(f => f.startsWith('out') && f.toLowerCase().endsWith('.jpg'));
+    if (!files.length) throw new Error('pdftoppm no genero imagen');
+    return fs.readFileSync(path.join(dir, files[0]));
+  } finally { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {} }
+}
+// GET lista de DTE facturados recientes (para cruzar con ordenes C2C en el terminal)
+app.get('/api/facturacion/c2c/dtes', requireIntegrationKey, (req, res) => {
+  try {
+    const empresa = String(req.query.empresa_id || '').trim();
+    const desde = String(req.query.desde || '').trim();
+    let sql = "SELECT id, empresa_id, folio_dte, tipo_dte, rut, rut_normalizado, razon_social, nombre_origen, email_receptor, monto, monto_total, fecha, fecha_facturacion FROM movimientos WHERE estado='facturado' AND folio_dte IS NOT NULL AND TRIM(folio_dte)<>''";
+    const args = [];
+    if (empresa) { sql += ' AND empresa_id=?'; args.push(empresa); }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(desde)) { sql += " AND substr(COALESCE(fecha_facturacion, fecha),1,10) >= ?"; args.push(desde); }
+    sql += ' ORDER BY COALESCE(fecha_facturacion, fecha) DESC, id DESC LIMIT 2000';
+    const rows = db.prepare(sql).all(...args);
+    res.json({ ok: true, dtes: rows.map(r => ({ movId: r.id, empresa_id: r.empresa_id, folio: r.folio_dte, tipoDte: r.tipo_dte, rut: r.rut, rutNorm: r.rut_normalizado, razonSocial: r.razon_social || r.nombre_origen || '', email: r.email_receptor || '', montoCLP: Math.round(r.monto_total || r.monto || 0), fecha: String(r.fecha_facturacion || r.fecha || '').slice(0, 10) })) });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+// GET imagen JPG del DTE (render del PDF). Se usa para adjuntar en el chat.
+app.get('/api/facturacion/c2c/dte-imagen/:mov_id', requireIntegrationKey, async (req, res) => {
+  try {
+    const mov = db.prepare('SELECT * FROM movimientos WHERE id=?').get(parseInt(req.params.mov_id));
+    if (!mov) return res.status(404).json({ error: 'Movimiento no encontrado' });
+    if (!mov.folio_dte) return res.status(400).json({ error: 'Movimiento sin folio DTE' });
+    const pdf = await _c2cPdfBuf(mov);
+    const jpg = await _pdfBufToJpg(pdf);
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.end(jpg);
+  } catch (e) { res.status(502).json({ error: (e && e.message) || String(e) }); }
+});
+
 app.get('/api/dte/pdf/:mov_id', requireAuth, async (req, res) => {
   const movId = parseInt(req.params.mov_id);
   if (!movId) return res.status(400).json({ error: 'ID de movimiento inválido' });

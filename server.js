@@ -4098,7 +4098,25 @@ async function _c2cPdfBuf(mov) {
     if (!dtePdfEsBinarioPdf(pb)) throw new Error('Haulmer base64 no es PDF');
     return pb;
   }
-  throw new Error('Proveedor DTE no soportado para imagen (solo Haulmer por ahora)');
+  // [C2CIMG] SimpleFactura (Vanher y otras) — misma logica que /api/dte/pdf/
+  const sfConf = empresa.simplefactura || {};
+  if (!sfConf.rut_emisor || (!sfConf.username && !sfConf.api_token)) {
+    throw new Error('Proveedor DTE no soportado: faltan credenciales SimpleFactura para ' + mov.empresa_id);
+  }
+  const _sfEmail = sfConf.username || 'api-token';
+  const _sfTok = await sfGetToken(_sfEmail, sfConf.password, sfConf.api_token || null);
+  const _sfPedir = async (ambiente) => {
+    const body = { credenciales: { rutEmisor: rutParaSF(sfConf.rut_emisor || empresa.rut || ''), nombreSucursal: (sfConf.nombre_sucursal || 'Casa Matriz').trim() }, dteReferenciadoExterno: { folio, codigoTipoDte: tipoDte, ambiente } };
+    const r = await fetch(`${SF_API}/dte/pdf`, { method: 'POST', headers: { 'Authorization': `Bearer ${_sfTok}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+    return { status: r.status, buf: Buffer.from(await r.arrayBuffer()) };
+  };
+  let _sfResp = await _sfPedir(0);
+  if (_sfResp.status !== 200 || !dtePdfEsBinarioPdf(_sfResp.buf)) {
+    const _r1 = await _sfPedir(1);
+    if (_r1.status === 200 && dtePdfEsBinarioPdf(_r1.buf)) _sfResp = _r1;
+  }
+  if (_sfResp.status !== 200 || !dtePdfEsBinarioPdf(_sfResp.buf)) throw new Error('SimpleFactura HTTP ' + _sfResp.status + ': ' + (_sfResp.buf.toString('utf8').substring(0, 200) || '(vacio)'));
+  return _sfResp.buf;
 }
 // Convierte la 1a pagina del PDF a JPG con pdftoppm (poppler-utils, instalado en Docker).
 async function _pdfBufToJpg(pdfBuf) {

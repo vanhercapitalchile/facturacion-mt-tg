@@ -4938,6 +4938,23 @@ async function handleImportFile(input) {
         }
       }
 
+      // Archivo equivocado: el export de contactos/emails (hoja "Contactos") no va aquí
+      if (clientes.length === 0) {
+        if (wb.SheetNames.some(n => /contactos/i.test(n))) {
+          resultEl.innerHTML = `<div style="background:rgba(241,196,15,.08);border-left:3px solid #f1c40f;padding:12px;border-radius:4px;">
+            <strong>⚠ Este es el archivo de contactos/emails</strong> (hoja "Contactos").<br>
+            <span style="font-size:12px;color:var(--txt2);">Aquí solo se importan los Excel con hojas <code>DME RECIBIDAS</code> / <code>DMP RECIBIDAS</code>.
+            Para actualizar correos usa <strong>Base de Clientes → 📧 Importar emails (Excel)</strong>.</span>
+          </div>`;
+          return;
+        }
+        resultEl.innerHTML = `<div style="background:rgba(231,76,60,.07);border-left:3px solid #e74c3c;padding:12px;border-radius:4px;">
+          <strong>⚠ 0 clientes encontrados</strong><br>
+          <span style="font-size:12px;color:var(--txt2);">El archivo no tiene hojas <code>DME RECIBIDAS</code> ni <code>DMP RECIBIDAS</code>. Hojas detectadas: ${wb.SheetNames.join(', ')}</span>
+        </div>`;
+        return;
+      }
+
       resultEl.innerHTML = `<p style="color:var(--txt2)">Importando ${clientes.length} clientes...</p>`;
 
       const res = await apiFetch('/api/clientes/import', {
@@ -4970,8 +4987,9 @@ function showImportEmailsModal() {
   modal.innerHTML = `
     <h3>📧 Importar emails masivos desde Excel</h3>
     <p style="font-size:12px;color:var(--txt2);margin:0 0 14px;">
-      El email del archivo <strong>siempre prima</strong> sobre la BD (incluso si actualmente hay un correo genérico tipo facturas@*).
-      Si el cliente no existe se crea. Si tiene RUT asociado (col G + H), también se le asigna el mismo email.
+      El email del archivo actualiza la BD (pisa correos genéricos tipo facturas@* e imports anteriores),
+      <strong>excepto</strong> los correos ingresados/corregidos <strong>a mano en el portal</strong> — esos prevalecen y se reportan como "protegidos".
+      Si el cliente no existe se crea. Si tiene RUT asociado ("RUT Sociedad" / "Emp. Asociada"), también se le asigna el mismo email.
     </p>
 
     <div class="form-group">
@@ -5065,8 +5083,8 @@ function parseImportEmailsFile(input) {
           nombre:            get('nombre_completo', 'nombre', 'razon_social', 'razón social'),
           email:             get('email', 'correo'),
           tipo:              get('tipo'),
-          asociado_rut:      get('empresa_asociada_rut', 'asociado_rut', 'rut_asociado'),
-          asociado_nombre:   get('empresa_asociada_nombre', 'asociado_nombre', 'nombre_asociado')
+          asociado_rut:      get('empresa_asociada_rut', 'asociado_rut', 'rut_asociado', 'rut sociedad'),
+          asociado_nombre:   get('empresa_asociada_nombre', 'asociado_nombre', 'nombre_asociado', 'emp. asociada', 'emp asociada', 'empresa asociada')
         };
       }).filter(f => f.empresa_id && f.rut && f.email);
 
@@ -5080,8 +5098,11 @@ function parseImportEmailsFile(input) {
         porEmp[f.empresa_id] = (porEmp[f.empresa_id] || 0) + 1;
         if (f.asociado_rut) conAsoc++;
       }
+      const empresasConocidas = new Set(Object.keys(DB.empresas || {}));
       const empresasHTML = Object.entries(porEmp)
-        .map(([k,v]) => `<span class="badge badge-blue">${k}: ${v}</span>`).join(' ');
+        .map(([k,v]) => empresasConocidas.has(k)
+          ? `<span class="badge badge-blue">${k}: ${v}</span>`
+          : `<span class="badge badge-red" title="Esta empresa no existe en el portal — sus filas se omitirán">${k}: ${v} ⚠ no existe</span>`).join(' ');
 
       if (filas.length === 0) {
         const empresaSeleccionada = (document.getElementById('iemail-empresa-override')?.value || '').trim();
@@ -5151,6 +5172,8 @@ async function applyImportEmails() {
         <tr><td>Cliente principal — actualizado</td><td><strong>${s.principal_actualizado}</strong></td></tr>
         <tr><td>Cliente principal — creado</td><td><strong>${s.principal_creado}</strong></td></tr>
         <tr><td>Cliente principal — sin cambio (email idéntico)</td><td>${s.principal_sin_cambio}</td></tr>
+        ${(s.principal_protegido_manual || s.asociado_protegido_manual) ? `<tr style="color:var(--gold,#f1c40f);"><td>🔒 Protegidos (email manual del portal prevalece)</td><td><strong>${(s.principal_protegido_manual||0) + (s.asociado_protegido_manual||0)}</strong></td></tr>` : ''}
+        ${s.empresa_desconocida ? `<tr style="color:var(--red);"><td>Omitidos — empresa no existe en el portal</td><td><strong>${s.empresa_desconocida}</strong></td></tr>` : ''}
         <tr><td>Cliente asociado — actualizado</td><td><strong>${s.asociado_actualizado}</strong></td></tr>
         <tr><td>Cliente asociado — creado</td><td><strong>${s.asociado_creado}</strong></td></tr>
         <tr><td>Cliente asociado — sin cambio</td><td>${s.asociado_sin_cambio}</td></tr>

@@ -257,6 +257,10 @@ try {
 // el correo real del cliente.
 try { db.exec('ALTER TABLE movimientos ADD COLUMN email_provisional INTEGER DEFAULT 0'); } catch(e){}
 try { db.exec('ALTER TABLE clientes ADD COLUMN email_provisional INTEGER DEFAULT 0'); } catch(e){}
+// email_manual (dic 2026): 1 = el email fue ingresado o corregido A MANO en el portal
+// (crear/editar cliente, edición rápida de contacto, email-rápido). Los imports
+// masivos de correos NO pisan un email manual — lo manual prevalece sobre el archivo.
+try { db.exec('ALTER TABLE clientes ADD COLUMN email_manual INTEGER DEFAULT 0'); } catch(e){}
 
 // ── Migration: fecha de emisión forzada (ago 2026) ───────────────────────────
 // Permite emitir un DTE con una FchEmis distinta a la fecha del movimiento
@@ -1071,10 +1075,12 @@ app.post('/api/clientes', requireAuth, (req, res) => {
   const rutNorm = normalizeRut(c.rut);
   // tipo_dte_forzado: NULL = según regla por RUT; válidos 33/34/39/41
   const tipoForzado = TIPOS_DTE_VALIDOS_FORZADO.includes(parseInt(c.tipo_dte_forzado)) ? parseInt(c.tipo_dte_forzado) : null;
+  // Cliente creado a mano en el portal: si trae email, es un email MANUAL (prevalece sobre imports)
+  const emailManualPost = (c.email && String(c.email).trim()) ? 1 : 0;
   const result = db.prepare(`
-    INSERT INTO clientes (empresa_id, tipo, rut, rut_normalizado, razon_social, giro, direccion, comuna, ciudad, nombre, email, telefono, representante_legal, rut_representante, tipo_dte_forzado, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-  `).run(empresaId, c.tipo || 'empresa', c.rut, rutNorm, c.razon_social, c.giro, c.direccion, c.comuna, c.ciudad, c.nombre, c.email, c.telefono, c.representante_legal, c.rut_representante, tipoForzado, now, now);
+    INSERT INTO clientes (empresa_id, tipo, rut, rut_normalizado, razon_social, giro, direccion, comuna, ciudad, nombre, email, telefono, representante_legal, rut_representante, tipo_dte_forzado, email_manual, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run(empresaId, c.tipo || 'empresa', c.rut, rutNorm, c.razon_social, c.giro, c.direccion, c.comuna, c.ciudad, c.nombre, c.email, c.telefono, c.representante_legal, c.rut_representante, tipoForzado, emailManualPost, now, now);
   res.json({ ok: true, id: result.lastInsertRowid });
 });
 
@@ -1085,7 +1091,7 @@ app.put('/api/clientes/:id', requireAuth, (req, res) => {
   let movsSincronizados = 0;
 
   // Permiso: empresa sólo puede editar clientes de su propia empresa
-  const target = db.prepare('SELECT empresa_id FROM clientes WHERE id = ?').get(req.params.id);
+  const target = db.prepare('SELECT empresa_id, email, email_manual FROM clientes WHERE id = ?').get(req.params.id);
   if (!target) return res.status(404).json({ error: 'Cliente no encontrado' });
   if (req.user.role !== 'admin' && target.empresa_id !== req.user.empresa) {
     return res.status(403).json({ error: 'Sin permiso para editar este cliente' });
@@ -1094,10 +1100,16 @@ app.put('/api/clientes/:id', requireAuth, (req, res) => {
   db.transaction(() => {
     // Actualizar datos del cliente
     const tipoForzadoPut = TIPOS_DTE_VALIDOS_FORZADO.includes(parseInt(c.tipo_dte_forzado)) ? parseInt(c.tipo_dte_forzado) : null;
+    // email_manual: marcar 1 solo si el operador CAMBIÓ el email (no por re-guardar el mismo);
+    // si lo deja vacío, se limpia el flag; si no lo tocó, se conserva lo que había.
+    const emailNuevoPut = String(c.email || '').trim();
+    const emailPrevioPut = String(target.email || '').trim();
+    const emailManualPut = !emailNuevoPut ? 0
+      : (emailNuevoPut.toLowerCase() !== emailPrevioPut.toLowerCase() ? 1 : (target.email_manual || 0));
     db.prepare(`
-      UPDATE clientes SET tipo=?, rut=?, rut_normalizado=?, razon_social=?, giro=?, direccion=?, comuna=?, ciudad=?, nombre=?, email=?, telefono=?, representante_legal=?, rut_representante=?, tipo_dte_forzado=?, updated_at=?
+      UPDATE clientes SET tipo=?, rut=?, rut_normalizado=?, razon_social=?, giro=?, direccion=?, comuna=?, ciudad=?, nombre=?, email=?, telefono=?, representante_legal=?, rut_representante=?, tipo_dte_forzado=?, email_manual=?, updated_at=?
       WHERE id=?
-    `).run(c.tipo, c.rut, rutNorm, c.razon_social, c.giro, c.direccion, c.comuna, c.ciudad, c.nombre, c.email, c.telefono, c.representante_legal, c.rut_representante, tipoForzadoPut, now, req.params.id);
+    `).run(c.tipo, c.rut, rutNorm, c.razon_social, c.giro, c.direccion, c.comuna, c.ciudad, c.nombre, c.email, c.telefono, c.representante_legal, c.rut_representante, tipoForzadoPut, emailManualPut, now, req.params.id);
     // Sincronizar tipo_dte en movs AÚN NO facturados ni en lote del mismo RUT
     // (pendiente/listo solamente — no toca facturados ni lotes existentes)
     if (rutNorm) {
@@ -1151,7 +1163,7 @@ app.patch('/api/clientes/:id/contacto', requireAuth, (req, res) => {
   const { email = '', telefono = '', giro = '' } = req.body || {};
   const now = nowCL();
 
-  const cliente = db.prepare('SELECT id, empresa_id, rut_normalizado FROM clientes WHERE id = ?').get(id);
+  const cliente = db.prepare('SELECT id, empresa_id, rut_normalizado, email, email_manual FROM clientes WHERE id = ?').get(id);
   if (!cliente) return res.status(404).json({ error: 'Cliente no encontrado' });
   if (req.user.role !== 'admin' && cliente.empresa_id !== req.user.empresa) {
     return res.status(403).json({ error: 'Sin permiso para editar este cliente' });
@@ -1167,8 +1179,12 @@ app.patch('/api/clientes/:id/contacto', requireAuth, (req, res) => {
     const esGenerico = emailClean.toLowerCase() === emailGenerico;
     const newProvisional = (emailClean && !esGenerico) ? 0 : (emailClean ? 1 : 0);
 
-    db.prepare('UPDATE clientes SET email=?, telefono=?, giro=?, email_provisional=?, updated_at=? WHERE id=?')
-      .run(emailClean, String(telefono).trim(), String(giro).trim(), newProvisional, now, id);
+    // email_manual: la edición rápida es tipeo humano → si cambió el email, marcar manual;
+    // vacío limpia el flag; sin cambio conserva el estado previo.
+    const emailManualPatch = !emailClean ? 0
+      : (emailClean.toLowerCase() !== String(cliente.email || '').trim().toLowerCase() ? 1 : (cliente.email_manual || 0));
+    db.prepare('UPDATE clientes SET email=?, telefono=?, giro=?, email_provisional=?, email_manual=?, updated_at=? WHERE id=?')
+      .run(emailClean, String(telefono).trim(), String(giro).trim(), newProvisional, emailManualPatch, now, id);
 
     // Si hay email, sincronizar en movs pendientes/listos/en_lote del mismo RUT en esta empresa
     // y propagar también el flag email_provisional (si email es real, desmarcar)
@@ -1210,15 +1226,15 @@ app.post('/api/clientes/email-rapido', requireAuth, (req, res) => {
       : db.prepare('SELECT * FROM clientes WHERE rut_normalizado = ?').get(rutNorm);
 
     if (cliente) {
-      // Actualizar email del cliente existente
-      db.prepare('UPDATE clientes SET email = ?, updated_at = ? WHERE id = ?').run(email, now, cliente.id);
+      // Actualizar email del cliente existente (email-rápido = tipeo humano → manual)
+      db.prepare('UPDATE clientes SET email = ?, email_manual = 1, updated_at = ? WHERE id = ?').run(email, now, cliente.id);
       clienteId = cliente.id;
       accion = 'actualizado';
     } else {
       // Crear cliente mínimo si no existe (se completará luego)
       const result = db.prepare(`
-        INSERT INTO clientes (empresa_id, tipo, rut, rut_normalizado, email, created_at, updated_at)
-        VALUES (?, 'empresa', ?, ?, ?, ?, ?)
+        INSERT INTO clientes (empresa_id, tipo, rut, rut_normalizado, email, email_manual, created_at, updated_at)
+        VALUES (?, 'empresa', ?, ?, ?, 1, ?, ?)
       `).run(empresaId || 'mt', rut, rutNorm, email, now, now);
       clienteId = result.lastInsertRowid;
       accion = 'creado';
@@ -1267,11 +1283,29 @@ app.post('/api/clientes/import', requireAuth, (req, res) => {
   res.json({ ok: true, imported, skipped });
 });
 
+// Helper import-emails: limpiar un email que viene sucio del archivo.
+// Casos reales (export contactos dic-2026): "a@x.cl / b@y.cl" (dos correos),
+// "Inversiones JL.chile@gmail.com" (texto con espacios antes del correo).
+// Retorna el primer email válido encontrado, o '' si no hay ninguno.
+function limpiarEmailImport(raw) {
+  const e = String(raw || '').trim();
+  if (!e) return '';
+  const partes = e.split(/[\/;,]+/).map(x => x.trim()).filter(Boolean);
+  for (const p of partes) {
+    const tokens = p.split(/\s+/).filter(t => t.includes('@'));
+    const cand = (tokens.length ? tokens[tokens.length - 1] : p).replace(/^<|>$/g, '');
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cand)) return cand;
+  }
+  return '';
+}
+
 // Importar emails masivos desde Excel con propagación a RUT asociado.
-// Política: el email del Excel SIEMPRE prima sobre lo que esté en BD
-// (especialmente sobre correos genéricos como facturas@*).
-// Si el cliente principal o el asociado no existen, los crea con datos básicos.
-// Sincroniza email_receptor en movimientos pendientes/listos del mismo RUT.
+// Política (dic 2026): el email del archivo actualiza la BD, EXCEPTO cuando el
+// email del cliente fue ingresado/corregido A MANO en el portal (email_manual=1):
+// lo manual siempre prevalece sobre el archivo. Sí pisa correos genéricos o
+// importados anteriores. Si el cliente principal o el asociado no existen, los
+// crea con datos básicos. Sincroniza email_receptor en movimientos
+// pendientes/listos/en_lote del mismo RUT (limpiando email_provisional).
 app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) => {
   const filas = req.body?.filas || [];
   if (!Array.isArray(filas) || filas.length === 0) {
@@ -1284,22 +1318,30 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
     principal_actualizado: 0,
     principal_creado: 0,
     principal_sin_cambio: 0,
+    principal_protegido_manual: 0,
     asociado_actualizado: 0,
     asociado_creado: 0,
     asociado_sin_cambio: 0,
+    asociado_protegido_manual: 0,
+    empresa_desconocida: 0,
     movs_sincronizados: 0,
     errores: []
   };
+  const MAX_ERRORES = 200;
+  const pushError = (obj) => { if (stats.errores.length < MAX_ERRORES) stats.errores.push(obj); };
+  // Empresas válidas del portal: filas con otra empresa (p.ej. mz-inversiones del
+  // export global) se reportan y se omiten — antes creaban clientes huérfanos.
+  const empresasValidas = new Set(Object.keys(getAppData('empresas') || {}));
 
-  const findCliente = db.prepare('SELECT id, email FROM clientes WHERE empresa_id=? AND rut_normalizado=?');
-  const updateEmail = db.prepare('UPDATE clientes SET email=?, updated_at=? WHERE id=?');
+  const findCliente = db.prepare('SELECT id, email, email_manual FROM clientes WHERE empresa_id=? AND rut_normalizado=?');
+  const updateEmail = db.prepare('UPDATE clientes SET email=?, email_provisional=0, email_manual=0, updated_at=? WHERE id=?');
   const insertCliente = db.prepare(`
     INSERT INTO clientes (empresa_id, tipo, rut, rut_normalizado, razon_social, giro, direccion, comuna, ciudad, nombre, email, telefono, representante_legal, rut_representante, created_at, updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `);
   const syncMovs = db.prepare(`
     UPDATE movimientos
-    SET email_receptor = ?, updated_at = ?
+    SET email_receptor = ?, email_provisional = 0, updated_at = ?
     WHERE empresa_id = ? AND rut_normalizado = ? AND estado IN ('pendiente','listo','en_lote')
   `);
 
@@ -1315,6 +1357,11 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
       if (emailActual.toLowerCase() === emailNuevo.toLowerCase()) {
         return 'sin_cambio';
       }
+      // Email ingresado a mano en el portal → prevalece sobre el archivo.
+      // (Solo si efectivamente hay un email guardado; un manual vacío no protege nada.)
+      if (existing.email_manual && emailActual) {
+        return 'protegido_manual';
+      }
       updateEmail.run(emailNuevo, now, existing.id);
       // Sincronizar también en movimientos
       const sync = syncMovs.run(emailNuevo, now, empresaId, rutNorm);
@@ -1322,7 +1369,11 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
       return 'actualizado';
     } else {
       // No existe: crear cliente nuevo con datos básicos del Excel
-      const tipoFinal = tipo || (parseInt(rutNorm.slice(0,-1)) >= 50000000 ? 'empresa' : 'persona');
+      // tipo: normalizar a 'empresa'/'persona' (el export trae 'Empresa' con mayúscula)
+      const tipoNorm = String(tipo || '').trim().toLowerCase();
+      const tipoFinal = (tipoNorm === 'empresa' || tipoNorm === 'persona')
+        ? tipoNorm
+        : (parseInt(rutNorm.slice(0,-1)) >= 50000000 ? 'empresa' : 'persona');
       insertCliente.run(
         empresaId, tipoFinal,
         rutFmt, rutNorm,
@@ -1344,13 +1395,25 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
         const empresaId = String(f.empresa_id || '').trim();
         const rut = String(f.rut || '').trim();
         const nombre = String(f.nombre || '').trim();
-        const email = String(f.email || '').trim();
+        const emailRaw = String(f.email || '').trim();
         const asociadoRut = String(f.asociado_rut || '').trim();
         const asociadoNom = String(f.asociado_nombre || '').trim();
         const tipo = String(f.tipo || '').trim() || null;
 
-        if (!empresaId || !rut || !email) {
-          stats.errores.push({ fila: i + 2, error: 'empresa_id/rut/email vacío' });
+        if (!empresaId || !rut || !emailRaw) {
+          pushError({ fila: i + 2, error: 'empresa_id/rut/email vacío' });
+          continue;
+        }
+        // Empresa que no existe en este portal (p.ej. mz-inversiones del export global) → omitir
+        if (!empresasValidas.has(empresaId)) {
+          stats.empresa_desconocida++;
+          pushError({ fila: i + 2, error: `empresa desconocida en el portal: ${empresaId} (rut=${rut})` });
+          continue;
+        }
+        // Limpiar email sucio ("a@x / b@y", texto con espacios, etc.)
+        const email = limpiarEmailImport(emailRaw);
+        if (!email) {
+          pushError({ fila: i + 2, error: `email inválido: "${emailRaw.substring(0, 60)}" (rut=${rut})` });
           continue;
         }
 
@@ -1359,7 +1422,8 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
         if (r1 === 'actualizado')   stats.principal_actualizado++;
         else if (r1 === 'creado')   stats.principal_creado++;
         else if (r1 === 'sin_cambio') stats.principal_sin_cambio++;
-        else if (r1 === null) stats.errores.push({ fila: i + 2, error: `RUT inválido o vacío (rut=${rut}, empresa=${empresaId})` });
+        else if (r1 === 'protegido_manual') stats.principal_protegido_manual++;
+        else if (r1 === null) pushError({ fila: i + 2, error: `RUT inválido o vacío (rut=${rut}, empresa=${empresaId})` });
 
         // 2. Cliente asociado (mismo email)
         if (asociadoRut) {
@@ -1367,9 +1431,10 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
           if (r2 === 'actualizado')   stats.asociado_actualizado++;
           else if (r2 === 'creado')   stats.asociado_creado++;
           else if (r2 === 'sin_cambio') stats.asociado_sin_cambio++;
+          else if (r2 === 'protegido_manual') stats.asociado_protegido_manual++;
         }
       } catch(e) {
-        stats.errores.push({ fila: i + 2, error: e.message });
+        pushError({ fila: i + 2, error: e.message });
       }
     }
   })();

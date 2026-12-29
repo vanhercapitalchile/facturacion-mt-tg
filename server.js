@@ -5939,6 +5939,10 @@ function parseBCICartola(buffer) {
   const data = XLSX_LIB.utils.sheet_to_json(ws, { header: 1, defval: '' });
 
   const movimientos = [];
+  // Conteo de estados del archivo (Recibidas/Enviadas/etc.) para diagnóstico:
+  // si el usuario exporta la vista "Enviadas" de BCI, el archivo es válido pero
+  // no trae nada facturable — el mensaje de error debe explicarlo.
+  const estadosArchivo = {};
   let headerIdx = -1;
   for (let i = 0; i < Math.min(20, data.length); i++) {
     const rowStr = data[i].map(c => String(c || '')).join('|');
@@ -5974,6 +5978,9 @@ function parseBCICartola(buffer) {
     const bancoOrigen = String(row[3] || '').trim();
     const cuentaOrig  = String(row[4] || '').trim();
 
+    const estadoFila = String(row[6] || '').trim();
+    if (estadoFila) estadosArchivo[estadoFila] = (estadosArchivo[estadoFila] || 0) + 1;
+
     let monto = row[5];
     if (typeof monto === 'string') {
       monto = parseFloat(monto.replace(/\./g, '').replace(',', '.').replace(/[$\s]/g, ''));
@@ -5995,6 +6002,8 @@ function parseBCICartola(buffer) {
       cuenta_origen: cuentaOrig
     });
   }
+  // Propiedad de diagnóstico (no afecta length/map/JSON del array)
+  movimientos._estados_archivo = estadosArchivo;
   return movimientos;
 }
 
@@ -6776,9 +6785,19 @@ app.post('/api/movimientos/cargar-y-procesar', requireAuth, upload.single('carto
     }
 
     if (movimientosRaw.length === 0) {
+      // Diagnóstico BCI: archivo válido pero solo con transferencias ENVIADAS
+      // (retiros) → explicar que falta exportar la vista "Recibidas".
+      let detalle = 'Verifica que el archivo corresponda al banco seleccionado y tenga el formato correcto.';
+      const est = movimientosRaw._estados_archivo;
+      if (est && Object.keys(est).length) {
+        const resumen = Object.entries(est).map(([k, v]) => `${v} ${k}`).join(', ');
+        const hayRecibidas = Object.keys(est).some(k => /recibid/i.test(k));
+        detalle = hayRecibidas
+          ? `El archivo trae ${resumen}, pero ninguna fila pasó los filtros (fecha/monto). Revisa el archivo.`
+          : `El archivo contiene ${resumen} y NINGUNA transferencia RECIBIDA — parece ser la exportación de "Enviadas" (retiros/egresos, no facturables). En BCI descarga la vista "Recibidas" de Transferencias y súbela de nuevo.`;
+      }
       return res.status(422).json({
-        error: `No se encontraron movimientos válidos en la cartola ${bancoCartola}. ` +
-               'Verifica que el archivo corresponda al banco seleccionado y tenga el formato correcto.'
+        error: `No se encontraron movimientos válidos en la cartola ${bancoCartola}. ` + detalle
       });
     }
 

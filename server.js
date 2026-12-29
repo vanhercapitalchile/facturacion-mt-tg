@@ -1068,6 +1068,21 @@ app.get('/api/clientes', requireAuth, (req, res) => {
   res.json(rows);
 });
 
+// ¿Es un correo genérico de facturación de alguna de las empresas (facturas@*)?
+// Se usa para que un genérico NUNCA quede marcado como email manual ni bloquee
+// el reemplazo por el correo real que venga en el import de contactos.
+function esEmailGenericoEmpresas(emailLower) {
+  if (!emailLower) return false;
+  try {
+    const empresas = getAppData('empresas') || {};
+    for (const e of Object.values(empresas)) {
+      const g = String(e?.email_facturacion || '').trim().toLowerCase();
+      if (g && g === emailLower) return true;
+    }
+  } catch (err) { /* conservador: no genérico */ }
+  return false;
+}
+
 app.post('/api/clientes', requireAuth, (req, res) => {
   const c = req.body;
   const empresaId = req.user.role === 'admin' ? c.empresa_id : req.user.empresa;
@@ -1076,7 +1091,10 @@ app.post('/api/clientes', requireAuth, (req, res) => {
   // tipo_dte_forzado: NULL = según regla por RUT; válidos 33/34/39/41
   const tipoForzado = TIPOS_DTE_VALIDOS_FORZADO.includes(parseInt(c.tipo_dte_forzado)) ? parseInt(c.tipo_dte_forzado) : null;
   // Cliente creado a mano en el portal: si trae email, es un email MANUAL (prevalece sobre imports)
-  const emailManualPost = (c.email && String(c.email).trim()) ? 1 : 0;
+  // Un correo GENÉRICO (facturas@* de cualquier empresa) nunca se marca manual:
+  // no es una corrección que proteger y el import debe poder reemplazarlo.
+  const emailPostClean = String(c.email || '').trim().toLowerCase();
+  const emailManualPost = (emailPostClean && !esEmailGenericoEmpresas(emailPostClean)) ? 1 : 0;
   const result = db.prepare(`
     INSERT INTO clientes (empresa_id, tipo, rut, rut_normalizado, razon_social, giro, direccion, comuna, ciudad, nombre, email, telefono, representante_legal, rut_representante, tipo_dte_forzado, email_manual, created_at, updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -1104,7 +1122,7 @@ app.put('/api/clientes/:id', requireAuth, (req, res) => {
     // si lo deja vacío, se limpia el flag; si no lo tocó, se conserva lo que había.
     const emailNuevoPut = String(c.email || '').trim();
     const emailPrevioPut = String(target.email || '').trim();
-    const emailManualPut = !emailNuevoPut ? 0
+    const emailManualPut = (!emailNuevoPut || esEmailGenericoEmpresas(emailNuevoPut.toLowerCase())) ? 0
       : (emailNuevoPut.toLowerCase() !== emailPrevioPut.toLowerCase() ? 1 : (target.email_manual || 0));
     db.prepare(`
       UPDATE clientes SET tipo=?, rut=?, rut_normalizado=?, razon_social=?, giro=?, direccion=?, comuna=?, ciudad=?, nombre=?, email=?, telefono=?, representante_legal=?, rut_representante=?, tipo_dte_forzado=?, email_manual=?, updated_at=?
@@ -1181,7 +1199,7 @@ app.patch('/api/clientes/:id/contacto', requireAuth, (req, res) => {
 
     // email_manual: la edición rápida es tipeo humano → si cambió el email, marcar manual;
     // vacío limpia el flag; sin cambio conserva el estado previo.
-    const emailManualPatch = !emailClean ? 0
+    const emailManualPatch = (!emailClean || esEmailGenericoEmpresas(emailClean.toLowerCase())) ? 0
       : (emailClean.toLowerCase() !== String(cliente.email || '').trim().toLowerCase() ? 1 : (cliente.email_manual || 0));
     db.prepare('UPDATE clientes SET email=?, telefono=?, giro=?, email_provisional=?, email_manual=?, updated_at=? WHERE id=?')
       .run(emailClean, String(telefono).trim(), String(giro).trim(), newProvisional, emailManualPatch, now, id);
@@ -1226,8 +1244,10 @@ app.post('/api/clientes/email-rapido', requireAuth, (req, res) => {
       : db.prepare('SELECT * FROM clientes WHERE rut_normalizado = ?').get(rutNorm);
 
     if (cliente) {
-      // Actualizar email del cliente existente (email-rápido = tipeo humano → manual)
-      db.prepare('UPDATE clientes SET email = ?, email_manual = 1, updated_at = ? WHERE id = ?').run(email, now, cliente.id);
+      // Actualizar email del cliente existente (email-rápido = tipeo humano → manual,
+      // salvo que sea un correo genérico facturas@*)
+      const manualRapido = esEmailGenericoEmpresas(String(email).trim().toLowerCase()) ? 0 : 1;
+      db.prepare('UPDATE clientes SET email = ?, email_manual = ?, updated_at = ? WHERE id = ?').run(email, manualRapido, now, cliente.id);
       clienteId = cliente.id;
       accion = 'actualizado';
     } else {
@@ -1358,8 +1378,10 @@ app.post('/api/clientes/import-emails', requireAuth, requireAdmin, (req, res) =>
         return 'sin_cambio';
       }
       // Email ingresado a mano en el portal → prevalece sobre el archivo.
-      // (Solo si efectivamente hay un email guardado; un manual vacío no protege nada.)
-      if (existing.email_manual && emailActual) {
+      // (Solo si efectivamente hay un email guardado; un manual vacío no protege
+      // nada, y un GENÉRICO facturas@* tampoco — aunque haya quedado marcado
+      // manual por datos históricos, el correo real del archivo debe entrar.)
+      if (existing.email_manual && emailActual && !esEmailGenericoEmpresas(emailActual.toLowerCase())) {
         return 'protegido_manual';
       }
       updateEmail.run(emailNuevo, now, existing.id);

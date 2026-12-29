@@ -140,6 +140,7 @@ try { db.exec('ALTER TABLE movimientos ADD COLUMN cargado_por TEXT'); } catch(e)
 // provisorias previas a estado oficial conservando facturación.
 //   Formato: {YYYY-MM-DD}_{monto_int}_{glosa_normalizada}_{seq_dentro_de_bucket}
 try { db.exec("ALTER TABLE movimientos ADD COLUMN tipo_cartola TEXT DEFAULT 'definitiva'"); } catch(e){}
+try { db.exec("ALTER TABLE movimientos ADD COLUMN orden_no TEXT DEFAULT ''"); } catch(e){}
 try { db.exec('ALTER TABLE movimientos ADD COLUMN dedup_key TEXT'); } catch(e){}
 try { db.exec('CREATE INDEX IF NOT EXISTS idx_mov_dedup ON movimientos(empresa_id, banco_cartola, dedup_key)'); } catch(e){}
 
@@ -3409,19 +3410,56 @@ function fechaItemDte(m) {
   const f = String(m?.fecha || '').trim();
   return /^\d{4}-\d{2}-\d{2}/.test(f) ? fechaParaSF(f.substring(0, 10)) : '';
 }
+// ── Operacion C2C en la glosa: consulta al TERMINAL el N de operacion por documento ──
+// Al emitir, por cada grupo (folio) pregunta al terminal la orden C2C inequivoca que
+// corresponde al TOTAL del documento (cubre pago 1:1 y pago dividido). Best-effort: si el
+// terminal no responde o el cruce no es inequivoco, el documento se emite sin operacion.
+async function _stampOrdenEnGrupos(grupos, empresaId) {
+  try {
+    const key = process.env.TERMINAL_INTEGRATION_KEY || '';
+    if (!key || !empresaId || !Array.isArray(grupos) || !grupos.length) return;
+    const base = (process.env.TERMINAL_BASE || 'https://terminal.tscapitalchile.app').replace(/\/+$/, '');
+    for (const g of grupos) {
+      try {
+        const m0 = (g.movs && g.movs[0]) || {};
+        const monto = Math.round(Number(g.monto_total) || (g.movs || []).reduce((s, m) => s + (Number(m.monto_total) || 0), 0) || 0);
+        const fecha = String((g.movs || []).reduce((mx, m) => { const f = String(m.fecha || '').substring(0, 10); return f > mx ? f : mx; }, '') || '').substring(0, 10);
+        const rut = String(m0.rut_normalizado || m0.rut || '').trim();
+        const nombre = String(m0.razon_social || m0.nombre_origen || '').trim();
+        if (!monto || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+        const qs = 'empresa_id=' + encodeURIComponent(empresaId) + '&monto=' + monto + '&fecha=' + encodeURIComponent(fecha) + '&rut=' + encodeURIComponent(rut) + '&nombre=' + encodeURIComponent(nombre);
+        const r = await fetch(base + '/api/c2c/orden-por-pago?' + qs, { headers: { 'x-integration-key': key }, signal: AbortSignal.timeout(8000) });
+        if (!r.ok) continue;
+        const j = await r.json();
+        if (j && j.ok && j.orderNo) {
+          const op = String(j.orderNo);
+          for (const m of (g.movs || [])) { m._orden_no = op; try { if (m.id) db.prepare("UPDATE movimientos SET orden_no=? WHERE id=?").run(op, m.id); } catch (_) {} }
+        }
+      } catch (e) { /* best-effort por grupo */ }
+    }
+  } catch (e) { /* best-effort */ }
+}
 function itemDteTexto(m) {
   const banco = bancoItemDte(m);
   const base = banco
     ? `Venta Activo Digital Stablecoin (USDT), transferencia a Banco ${banco}`
     : 'Venta Activo Digital Stablecoin (USDT), transferencia a Banco';
   const fechaTx = fechaItemDte(m);
-  return fechaTx ? `${base} (Transf. ${fechaTx})` : base;
+  const conFecha = fechaTx ? `${base} (Transf. ${fechaTx})` : base;
+  const op = String((m && (m._orden_no || m.orden_no)) || '').trim();
+  return op ? `${conFecha} · Operación ${op}` : conFecha;
 }
 function itemDteTextoCorto(m, maxLen = 80) {
+  const op = String((m && (m._orden_no || m.orden_no)) || '').trim();
   const full = itemDteTexto(m);
   if (full.length <= maxLen) return full;
   const banco = bancoItemDte(m);
   const fechaTx = fechaItemDte(m);
+  if (op) {
+    const cOp = `Activo Digital USDT${fechaTx ? ` (${fechaTx})` : ''} · Op. ${op}`;
+    if (cOp.length <= maxLen) return cOp;
+    return (`Op. ${op}`).substring(0, maxLen);
+  }
   const compacto = `Venta Activo Digital Stablecoin (USDT), transferencia a Banco ${banco}${fechaTx ? ` (${fechaTx})` : ''}`;
   if (compacto.length <= maxLen) return compacto;
   const minimo = `Venta Activo Digital Stablecoin (USDT), Banco ${banco}${fechaTx ? ` (${fechaTx})` : ''}`;
@@ -3732,6 +3770,7 @@ app.post('/api/facturacion/emitir-haulmer/:lote_id', requireAuth, async (req, re
   await getUFCLP(todayCL()); // poblar caché UF para el umbral de agrupación
   const umbralAgrup = umbralAgrupacionSyncCLP();
   const grupos = agruparMovsParaSF(movs, empresa, umbralAgrup);
+  try { await _stampOrdenEnGrupos(grupos, lote.empresa_id); } catch (e) {}
   const gruposMulti = grupos.filter(g => g.movs.length > 1).length;
   console.log(`[HAULMER AGRUPACION] ${movs.length} movimientos → ${grupos.length} DTE (${gruposMulti} agrupados, umbral 135UF=$${umbralAgrup.toLocaleString('es-CL')})`);
 
@@ -4325,6 +4364,7 @@ app.post('/api/facturacion/emitir/:lote_id', requireAuth, async (req, res) => {
     await getUFCLP(todayCL());
     const umbralCLP = umbralAgrupacionSyncCLP();
     const grupos = agruparMovsParaSF(movs, empresa, umbralCLP);
+    try { await _stampOrdenEnGrupos(grupos, lote.empresa_id); } catch (e) {}
     const gruposMulti = grupos.filter(g => g.movs.length > 1).length;
     console.log(`[SF AGRUPACION] ${movs.length} movimientos → ${grupos.length} DTE (${gruposMulti} agrupados, umbral 135UF=$${umbralCLP.toLocaleString('es-CL')})`);
     const csvContent = buildSfCsvContentAgrupado(grupos, empresa);
